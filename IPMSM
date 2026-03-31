@@ -1,0 +1,139 @@
+import math
+import numpy as np
+import matplotlib.pyplot as plt
+
+class MotorIPMSM:
+    """
+    Simulador Térmico e Elétrico de Motor IPMSM V-Shape (Rotor Interno).
+    Desenvolvido para análise de regime transitório e dimensionamento de sobrecarga.
+    """
+    
+    def __init__(self, d_ext=0.150, d_int=0.096, l_stack=0.110, z=24, polos=16):
+        # Geometria do Estator (m)
+        self.D_ext = d_ext
+        self.D_int = d_int
+        self.L_stack = l_stack
+        self.Z = z
+        self.polos = polos
+        
+        # Propriedades dos Materiais
+        self.rho_cu_20 = 1.68e-8   # Resistividade Cobre a 20C (Ohm.m)
+        self.alpha_cu = 0.00393    # Coeficiente temp. Cobre
+        self.densidade_cu = 8960.0 # kg/m^3
+        self.densidade_fe = 7650.0 # kg/m^3
+        self.cp_cu = 385.0         # J/kg.K
+        self.cp_fe = 460.0         # J/kg.K
+        self.cp_al = 897.0         # J/kg.K
+        
+        # Parâmetros Térmicos
+        self.T_amb = 25.0
+        self.T_max_limite = 200.0  # Classe H
+        self.massa_carcaca_al = 10.0 # Estimativa WEG 112M (kg)
+        self.R_th_total = 0.85     # Resistencia térmica global (K/W)
+        
+        # Variáveis de Estado Calculadas
+        self.R_fase_20 = 0.0
+        self.C_th = 0.0
+        self.m_fe = 0.0
+        self.m_cu = 0.0
+        
+    def configurar_enrolamento(self, awg=20, n_s=8, a=2, fill_factor=0.4, area_ranhura_mm2=210.0):
+        """Calcula a bitola, resistência DC e massa de cobre."""
+        area_mm2 = 0.012668 * math.pow(92, (36 - awg) / 39.0)
+        self.A_wire = area_mm2 * 1e-6
+        
+        h_slot = 0.020
+        L_end_turn = (math.pi * (self.D_int + h_slot) / self.polos) * 1.0 * 1.3
+        self.L_avg = 2 * self.L_stack + 2 * L_end_turn
+        
+        A_cu_slot = area_ranhura_mm2 * fill_factor
+        N_cond_slot = n_s * 2
+        self.np = math.floor((A_cu_slot / N_cond_slot) / area_mm2)
+        
+        comp_total = self.L_avg * n_s
+        area_efetiva = a * (self.np * self.A_wire)
+        self.R_fase_20 = (self.rho_cu_20 * comp_total) / area_efetiva
+        
+        self.m_cu = self.Z * (A_cu_slot * 1e-6) * (self.L_stack * 1.5) * self.densidade_cu
+        
+        V_cilindro = (math.pi / 4) * (self.D_ext**2 - self.D_int**2) * self.L_stack
+        V_ranhuras = self.Z * (area_ranhura_mm2 * 1e-6) * self.L_stack
+        self.m_fe = (V_cilindro - V_ranhuras) * 0.95 * self.densidade_fe
+        
+        self.C_th = (self.m_cu * self.cp_cu) + (self.m_fe * self.cp_fe) + (self.massa_carcaca_al * self.cp_al)
+        
+        print(f"--- Enrolamento Configurado ---")
+        print(f"Fios paralelos (np): {self.np} | Resistencia 20°C: {self.R_fase_20:.5f} Ohm")
+        print(f"Massa Cu: {self.m_cu:.2f} kg | Massa Fe: {self.m_fe:.2f} kg | C_th: {self.C_th:.1f} J/K\n")
+
+    def calcular_perdas_ferro(self, rpm, B_max=1.5):
+        """Retorna as perdas no ferro (Watts) para a rotação dada."""
+        f_e = (rpm * (self.polos / 2)) / 60.0
+        if f_e == 0: return 0.0
+        
+        k_h = 0.015 ; k_c = 0.00004 ; k_e = 0.001
+        
+        p_h = k_h * f_e * (B_max ** 2.0)
+        p_c = k_c * (f_e ** 2.0) * (B_max ** 2.0)
+        p_e = k_e * (f_e ** 1.5) * (B_max ** 1.5)
+        
+        return (p_h + p_c + p_e) * self.m_fe
+
+    def simular_regime_transitorio(self, corrente_rms=133.0, rpm=1000.0, tempo_max_segundos=7200):
+        """Executa a integração de Euler para obter a curva de aquecimento."""
+        T_atual = self.T_amb
+        tempo_s = 0.0
+        dt = 0.5
+        
+        P_fe = self.calcular_perdas_ferro(rpm)
+        
+        self.historico_tempo = []
+        self.historico_temp = []
+        
+        print(f"Iniciando simulação térmica (I={corrente_rms}A, RPM={rpm})...")
+        
+        while T_atual < self.T_max_limite and tempo_s < tempo_max_segundos:
+            R_atual = self.R_fase_20 * (1 + self.alpha_cu * (T_atual - 20.0))
+            P_joule = 3 * R_atual * (corrente_rms ** 2)
+            
+            P_total = P_joule + P_fe
+            Q_dissipado = (T_atual - self.T_amb) / self.R_th_total
+            
+            dT = ((P_total - Q_dissipado) / self.C_th) * dt
+            T_atual += dT
+            tempo_s += dt
+            
+            if round(tempo_s, 1) % 1.0 == 0:
+                self.historico_tempo.append(tempo_s / 60.0)
+                self.historico_temp.append(T_atual)
+                
+            if dT < 0.00005:
+                print(f"Equilíbrio térmico atingido em {T_atual:.1f}°C após {tempo_s/60:.1f} min.")
+                break
+                
+        if T_atual >= self.T_max_limite:
+            print(f"ALERTA: Motor atingiu limite de {self.T_max_limite}°C em {(tempo_s/60):.2f} minutos.")
+            
+        return self.historico_tempo, self.historico_temp
+
+    def plotar_resultados(self):
+        """Plota a curva de temperatura."""
+        plt.figure(figsize=(10, 6))
+        plt.plot(self.historico_tempo, self.historico_temp, 'b-', linewidth=2, label='Temperatura do Estator')
+        plt.axhline(y=self.T_max_limite, color='r', linestyle='--', label='Limite Classe H (200°C)')
+        
+        plt.title('Aquecimento Transitório do IPMSM', fontsize=14)
+        plt.xlabel('Tempo (Minutos)', fontsize=12)
+        plt.ylabel('Temperatura (°C)', fontsize=12)
+        plt.fill_between(self.historico_tempo, self.historico_temp, self.T_amb, color='blue', alpha=0.1)
+        
+        plt.grid(True, linestyle=':', alpha=0.7)
+        plt.legend()
+        plt.tight_layout()
+        plt.show()
+
+if __name__ == "__main__":
+    meu_motor = MotorIPMSM(d_ext=0.150, d_int=0.096, l_stack=0.110, z=24, polos=16)
+    meu_motor.configurar_enrolamento(awg=20, n_s=8, a=2, fill_factor=0.4)
+    meu_motor.simular_regime_transitorio(corrente_rms=133.0, rpm=1000.0)
+    meu_motor.plotar_resultados()
